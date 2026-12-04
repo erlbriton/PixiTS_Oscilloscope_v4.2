@@ -6,6 +6,7 @@ import { updateMismatchClass, baseControllerMismatch } from './controller-write.
 import { planControllerWrite } from '../ini-manager/tree-core.js';
 import { writeRegistersFC16, readHoldingRegistersFC03 } from '../serial/serial-actions.js';
 import { getTableEditorState } from '../ini-manager/table-editor.js';
+import '../css/copy-busy.css';
 
 /**
  * Копирует значения Контроллера (колонки 6,7) в Базу (колонки 4,5)
@@ -272,99 +273,8 @@ async function writeOneTarget(
 }
 
 /**
- * Фаза 2: сгруппированное чтение всех затронутых регистров и обновление ячеек.
- * Обновляем ячейки только там, где прочитанное совпало с записанным.
- * Для несовпавших строк — ничего не трогаем, они подсветятся row-mismatch.
- *
- * Возвращает массив неуспешных строк в порядке появления в таблице
- * (сверху вниз). Внешний код использует его для стрелок ▼ и прокрутки.
- */
-async function readBackAndUpdateUI(
-    written: WrittenTarget[],
-    slaveAddr: number,
-): Promise<HTMLTableRowElement[]> {
-    if (written.length === 0) return [];
-
-    // Собираем все адреса, которые нужно прочитать (с учётом 32-битных слов).
-    const allAddrs = new Set<number>();
-    for (const w of written) {
-        for (let i = 0; i < w.expectedWords.length; i++) {
-            allAddrs.add(w.startReg + i);
-        }
-    }
-
-    const batches = buildBatches([...allAddrs], 10, 125);
-    console.log(
-        `[BASE→CONTROLLER] Обратное чтение: ${allAddrs.size} регистров в ${batches.length} батч(ах)`,
-    );
-
-    const readMap = new Map<number, number>();
-    for (const b of batches) {
-        const words = await readHoldingRegistersFC03(slaveAddr, b.start, b.count);
-        if (!words) {
-            console.warn(`[BASE→CONTROLLER] Батч r${b.start.toString(16)}..r${(b.start + b.count - 1).toString(16)} не прочитан`);
-            continue;
-        }
-        for (let i = 0; i < words.length; i++) {
-            readMap.set(b.start + i, words[i]);
-        }
-    }
-
-    let updated = 0;
-    const failedRows: HTMLTableRowElement[] = [];
-    for (const w of written) {
-        // Проверяем, что все записанные слова прочитались обратно без изменений.
-        let allMatch = true;
-        for (let i = 0; i < w.expectedWords.length; i++) {
-            if (readMap.get(w.startReg + i) !== w.expectedWords[i]) {
-                allMatch = false;
-                break;
-            }
-        }
-        if (!allMatch) {
-            // Запоминаем все неуспешные строки в порядке их появления в таблице.
-            // Порядок важен: самая нижняя получит признак «последняя», и
-            // стрелка ▼ в неё не ставится (см. markFailedRows).
-            failedRows.push(w.tr);
-            continue;
-        }
-
-        const tds = w.tr.querySelectorAll('td');
-        if (tds[6] && tds[4]) tds[6].innerHTML = tds[4].innerHTML;
-        if (tds[7] && tds[5]) tds[7].innerHTML = tds[5].innerHTML;
-
-        let parts: string[] = [];
-        try { parts = JSON.parse(w.tr.dataset.parts || '[]'); } catch { parts = []; }
-
-        if (w.hexIndex >= 0 && w.hexIndex < parts.length) {
-            if (w.kind === 'words') {
-                parts[w.hexIndex] = w.baseText;
-            } else if (w.kind === 'byte') {
-                const byteHex = 'x' + w.byteValue.toString(16).toUpperCase().padStart(2, '0');
-                parts[w.hexIndex] = byteHex;
-            } else if (w.kind === 'bit') {
-                const bitHex = 'x' + String(w.bitValue).padStart(4, '0');
-                parts[w.hexIndex] = bitHex;
-                if (parts.length > 0) parts[parts.length - 1] = bitHex;
-            }
-        }
-        w.tr.dataset.parts = JSON.stringify(parts);
-
-        updateMismatchClass(w.tr, w.dataType);
-        updated++;
-    }
-
-    console.log(
-        `[BASE→CONTROLLER] Подтверждено чтением: ${updated} из ${written.length}` +
-        (failedRows.length > 0 ? `, не подтверждено: ${failedRows.length}` : ''),
-    );
-    return failedRows;
-}
-
-/**
  * Копирует в Контроллер только параметры, где База ≠ Контроллер.
- * Двухфазная схема: сначала все записи, потом одно групповое чтение.
- * Никаких модальных окон — успех/ошибка видны по подсветке строк.
+ * После завершения записи выдерживает паузу 2000 мс и кликает по #refresh-btn.
  */
 export async function copyBaseToController(): Promise<void> {
     const stateObj = getTableEditorState();
@@ -397,69 +307,81 @@ export async function copyBaseToController(): Promise<void> {
         await new Promise((resolve) => setTimeout(resolve, 50));
     }
 
-    const written: WrittenTarget[] = [];
+     const written: WrittenTarget[] = [];
+    const REFRESH_DELAY_MS = 4000;
+
+   const overlay = document.createElement('div');
+    overlay.id = 'copy-busy-overlay';
+    overlay.className = 'copy-busy-overlay';
+
+    const spinner = document.createElement('div');
+    spinner.className = 'copy-busy-spinner';
+
+    const label = document.createElement('span');
+    label.className = 'copy-busy-label';
+    label.textContent = 'Идёт запись в контроллер...';
+
+    overlay.appendChild(spinner);
+    overlay.appendChild(label);
+    document.body.appendChild(overlay);
+
+    const removeOverlay = (): void => {
+        overlay.remove();
+    };
 
     try {
-        // Снимаем стрелки ▼ от предыдущего копирования — чтобы не накапливались.
-        clearFailedArrows();
+       // ─── ФАЗА 1: запись всех параметров ──────────────────────────────────
+       const t0 = Date.now();
+       for (const tr of targets) {
+           const result = await writeOneTarget(tr, slaveAddr);
+           if (result) written.push(result);
+       }
+       console.log(
+           `[BASE→CONTROLLER] Фаза 1 (запись): ${written.length} из ${targets.length} за ${Date.now() - t0} мс`,
+       );
 
-        // ─── ФАЗА 1: запись всех параметров (без чтения после каждой) ────────
-        const t0 = Date.now();
-        for (const tr of targets) {
-            const result = await writeOneTarget(tr, slaveAddr);
-            if (result) written.push(result);
-        }
-        console.log(
-            `[BASE→CONTROLLER] Фаза 1 (запись): ${written.length} из ${targets.length} за ${Date.now() - t0} мс`,
-        );
+       // ─── Пауза после записи и клик по «Обновить» ───────────────────────
+       if (written.length > 0) {
+           console.log(
+               `[BASE→CONTROLLER] Запись завершена (${written.length}), пауза ${REFRESH_DELAY_MS} мс перед кликом #refresh-btn`,
+           );
+           await new Promise((resolve) => setTimeout(resolve, REFRESH_DELAY_MS));
 
-        // ─── ФАЗА 2: групповое чтение всех записанных регистров ──────────────
-        const t1 = Date.now();
-        const failedRows = await readBackAndUpdateUI(written, slaveAddr);
-        console.log(`[BASE→CONTROLLER] Фаза 2 (чтение + UI): ${Date.now() - t1} мс`);
+           const refreshBtn = document.getElementById('refresh-btn') as HTMLButtonElement | null;
+           if (refreshBtn) {
+               refreshBtn.click();
+           }
+       }
+   } finally {
+      removeOverlay();
 
-        // Ставим стрелки ▼ в незаписавшихся строках, кроме самой нижней.
-        // Если незаписавшихся 0 или 1 — стрелки не появятся (см. markFailedRows).
-        markFailedRows(failedRows);
+      // КРИТИЧНО: перед диспатчем события request-polling-restart нужно
+      // дождаться, когда старый readLoop полностью завершится и сбросит
+      // isLoopRunning = false. См. комментарий в предыдущей версии — логика
+      // не изменилась.
+      if (wasPolling) {
+          const appStateRef = (window as unknown as {
+              appState?: { isLoopRunning?: boolean };
+          }).appState;
 
-        // Если что-то не записалось — прокручиваем таблицу к самой верхней
-        // неуспешной строке, чтобы пользователь сразу её увидел. Дальше
-        // ориентируется по стрелкам: ▼ = ниже есть ещё.
-        if (failedRows.length > 0) {
-            failedRows[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-    } finally {
-        if (wasPolling && stateObj) {
-            stateObj.isPolling = true;
-        }
-    }
-
-    // КРИТИЧНО: перед диспатчем события request-polling-restart нужно
-    // дождаться, когда старый readLoop полностью завершится и сбросит
-    // isLoopRunning = false. См. комментарий в предыдущей версии — логика
-    // не изменилась.
-    if (wasPolling) {
-        const appStateRef = (window as unknown as {
-            appState?: { isLoopRunning?: boolean };
-        }).appState;
-
-        const waitForLoopStop = async (): Promise<void> => {
-            const MAX_WAIT_MS = 2000;
-            const STEP_MS = 50;
-            let waited = 0;
-            while (appStateRef?.isLoopRunning && waited < MAX_WAIT_MS) {
-                await new Promise((r) => setTimeout(r, STEP_MS));
-                waited += STEP_MS;
-            }
-            if (appStateRef?.isLoopRunning) {
-                console.warn(
-                    '[BASE→CONTROLLER] readLoop не завершился за 2 сек — ' +
-                    'перезапуск может не сработать',
-                );
-            }
-        };
-        void waitForLoopStop().then(() => {
-            window.dispatchEvent(new CustomEvent('app:request-polling-restart'));
-        });
-    }
+          const waitForLoopStop = async (): Promise<void> => {
+              const MAX_WAIT_MS = 2000;
+              const STEP_MS = 50;
+              let waited = 0;
+              while (appStateRef?.isLoopRunning && waited < MAX_WAIT_MS) {
+                  await new Promise((r) => setTimeout(r, STEP_MS));
+                  waited += STEP_MS;
+              }
+              if (appStateRef?.isLoopRunning) {
+                  console.warn(
+                      '[BASE→CONTROLLER] readLoop не завершился за 2 сек — ' +
+                      'перезапуск может не сработать',
+                  );
+              }
+          };
+          void waitForLoopStop().then(() => {
+              window.dispatchEvent(new CustomEvent('app:request-polling-restart'));
+          });
+      }
+  }
 }
