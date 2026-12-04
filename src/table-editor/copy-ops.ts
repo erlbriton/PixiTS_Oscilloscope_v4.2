@@ -355,14 +355,29 @@ export async function copyBaseToController(): Promise<void> {
    } finally {
       removeOverlay();
 
-      // КРИТИЧНО: перед диспатчем события request-polling-restart нужно
-      // дождаться, когда старый readLoop полностью завершится и сбросит
-      // isLoopRunning = false. См. комментарий в предыдущей версии — логика
-      // не изменилась.
       if (wasPolling) {
+          if (stateObj) {
+              stateObj.isPolling = true;
+          }
+
+          const oscRef = (window as unknown as {
+              osc?: {
+                  settings?: { isPolling?: boolean; followLive?: () => void };
+                  toolbar?: { updatePollingButtonState?: () => void };
+              };
+          }).osc;
+          if (oscRef?.settings) {
+              oscRef.settings.isPolling = true;
+              oscRef.settings.followLive?.();
+          }
+          oscRef?.toolbar?.updatePollingButtonState?.();
+
           const appStateRef = (window as unknown as {
-              appState?: { isLoopRunning?: boolean };
+              appState?: { isLoopRunning?: boolean; isPolling?: boolean };
           }).appState;
+          if (appStateRef) {
+              appStateRef.isPolling = true;
+          }
 
           const waitForLoopStop = async (): Promise<void> => {
               const MAX_WAIT_MS = 2000;
